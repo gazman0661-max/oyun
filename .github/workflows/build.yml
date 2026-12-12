@@ -1,53 +1,261 @@
-name: Android Build
+name: Zip'i derle (Android APK + AAB)
 
+# Repo köküne oyun zip'ini yükle/güncelle -> otomatik derlenir.
+# Birden fazla zip varsa en son commit'lenen zip kullanılır.
 on:
   push:
-    branches: [main, master]
-  pull_request:
+    paths:
+      - "*.zip"
   workflow_dispatch:
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+defaults:
+  run:
+    working-directory: game
+
+env:
+  # "latest" = Godot'un son kararlı sürümü (Play şu an targetSdk 36 istiyor; 4.3 bunu karşılamaz).
+  # Sabitlemek istersen: GODOT_VERSION: 4.7.2-stable
+  GODOT_VERSION: 4.7.2-stable
+  # Eklenti zip linkini elle vermek istersen doldur; boşsa en son sürüm GitHub'dan çekilir.
+  IAPP_URL: ""
+  ANDROID_PACKAGE: ${{ vars.ANDROID_PACKAGE }}
 
 jobs:
   build:
-    name: Debug APK + Release AAB (unsigned)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Zip'i aç
+        working-directory: ${{ github.workspace }}
+        run: |
+          BEST=""; BEST_T=0
+          for f in *.zip; do
+            [ -f "$f" ] || continue
+            t=$(git log -1 --format=%ct -- "$f")
+            t=${t:-0}
+            if [ "$t" -ge "$BEST_T" ]; then BEST="$f"; BEST_T="$t"; fi
+          done
+          [ -n "$BEST" ] || { echo "::error::Repo kökünde .zip bulunamadı."; exit 1; }
+          echo "Kullanılan zip: $BEST"
+          rm -rf "$RUNNER_TEMP/src" game
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$BEST" -d "$RUNNER_TEMP/src"
+          GD=$(find "$RUNNER_TEMP/src" -name project.godot -not -path "*/addons/*" | head -1)
+          [ -n "$GD" ] || { echo "::error::Zip içinde project.godot yok."; exit 1; }
+          mv "$(dirname "$GD")" game
+          ls game
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
+      - name: Godot sürümünü belirle
+        run: |
+          if [ "$GODOT_VERSION" = "latest" ]; then
+            TAG=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+              https://api.github.com/repos/godotengine/godot/releases/latest | jq -r .tag_name)
+          else
+            TAG="$GODOT_VERSION"
+          fi
+          echo "Godot: $TAG"
+          echo "GODOT_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "GODOT_TPL_DIR=${TAG/-/.}" >> "$GITHUB_ENV"
+          VER="${TAG%%-*}"
+          echo "GODOT_MINOR=$(echo "$VER" | cut -d. -f1,2)" >> "$GITHUB_ENV"
 
-      - run: flutter --version
-      - run: flutter pub get
-      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: Godot + export şablonlarını indir
+        run: |
+          cd "$RUNNER_TEMP"
+          BASE="https://github.com/godotengine/godot/releases/download/$GODOT_TAG"
+          curl -fsSL -o godot.zip "$BASE/Godot_v${GODOT_TAG}_linux.x86_64.zip"
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_TAG}_linux.x86_64" /usr/local/bin/godot
+          curl -fsSL -o tpl.tpz "$BASE/Godot_v${GODOT_TAG}_export_templates.tpz"
+          mkdir -p "$HOME/.local/share/godot/export_templates/$GODOT_TPL_DIR"
+          unzip -q tpl.tpz -d tpl
+          mv tpl/templates/* "$HOME/.local/share/godot/export_templates/$GODOT_TPL_DIR/"
+          rm -rf tpl tpl.tpz godot.zip
+          godot --version
 
-      # Debug APK: Android'in otomatik debug anahtarıyla imzalanır
-      - name: Debug APK
-        run: flutter build apk --debug --build-number=${{ github.run_number }}
+      - name: Android Gradle şablonunu kur
+        run: |
+          if [ ! -d android/build ] || [ "$(cat android/.build_version 2>/dev/null)" != "$GODOT_TPL_DIR" ]; then
+            rm -rf android/build
+            mkdir -p android/build
+            unzip -q "$HOME/.local/share/godot/export_templates/$GODOT_TPL_DIR/android_source.zip" -d android/build
+            echo "$GODOT_TPL_DIR" > android/.build_version
+            touch android/build/.gdignore
+          fi
 
-      # Release AAB: imzasız (manuel imzalanacak)
-      - name: Release AAB (unsigned)
-        run: flutter build appbundle --release --build-number=${{ github.run_number }}
+      - name: LevelPlay + Firebase Java dosyalarını şablona kopyala (export eklentisine güvenme)
+        run: |
+          set -euo pipefail
+          G=$(find android/build -type f -name 'GodotApp.*' -path '*com/godot/game*' | head -n1 || true)
+          if [ -n "$G" ]; then ROOT="${G%/com/godot/game/*}"; else ROOT="android/build/src"; fi
+          echo "Kaynak kök klasörü: $ROOT"
+          mkdir -p "$ROOT/com/jellygalaxy/ads"
+          cp addons/LevelPlayAds/android_src/com/jellygalaxy/ads/*.java "$ROOT/com/jellygalaxy/ads/"
+          ls -la "$ROOT/com/jellygalaxy/ads/"
+          [ -f firebase/google-services.json ] && echo "Firebase: google-services.json VAR" || echo "::warning::firebase/google-services.json yok: Firebase olayları gönderilmez"
+
+      - name: Portre "zorunlu donanım" uyarısını engelle (screen.portrait -> required=false)
+        run: |
+          echo "Şablondaki manifest dosyaları:"
+          find android/build -name AndroidManifest.xml | sort
+          python3 - <<'PY'
+          import glob, re
+          add = '    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />\n'
+          done = 0
+          for p in sorted(glob.glob("android/build/**/AndroidManifest.xml", recursive=True)):
+              s = open(p, encoding="utf-8").read()
+              # sadece uygulama manifesti: <application içeren, kütüphane (lib/) olmayan
+              if "<application" not in s or "/lib/" in p:
+                  continue
+              s = re.sub(r'\s*<uses-feature[^>]*android\.hardware\.screen\.portrait[^>]*/>', '', s)
+              s = s.replace("<application", add + "    <application", 1)
+              open(p, "w", encoding="utf-8").write(s)
+              print("screen.portrait -> required=false yazıldı:", p)
+              done += 1
+          if done == 0:
+              # Kozmetik bir ayar; bulunamazsa derlemeyi durdurma.
+              print("::warning::Uygulama manifesti bulunamadı, portre uyarısı yaması atlandı.")
+          PY
+
+      - name: Android SDK bileşenlerini kur (sürümler Godot şablonundan okunur)
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          CFG=android/build/config.gradle
+          BT=$(grep -oP "buildTools\s*:\s*'\K[^']+" "$CFG" || true)
+          CS=$(grep -oP "compileSdk\s*:\s*\K[0-9]+" "$CFG" || true)
+          NDK=$(grep -oP "ndkVersion\s*:\s*'\K[^']+" "$CFG" || true)
+          echo "buildTools=$BT compileSdk=$CS ndk=$NDK"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          PKGS=("platform-tools" "cmdline-tools;latest" "cmake;3.10.2.4988404")
+          [ -n "$BT" ] && PKGS+=("build-tools;$BT")
+          [ -n "$CS" ] && PKGS+=("platforms;android-$CS")
+          [ -n "$NDK" ] && PKGS+=("ndk;$NDK")
+          "$SDKM" "${PKGS[@]}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      - name: Godot editör ayarları (SDK/JDK yolları)
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          for f in "editor_settings-4.tres" "editor_settings-$GODOT_MINOR.tres"; do
+            cat > "$HOME/.config/godot/$f" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          EOF
+          done
+
+      - name: Export ayarlarını hazırla
+        run: |
+          if [ ! -f export_presets.cfg ]; then
+            cp ci/export_presets.android.cfg export_presets.cfg
+          else
+            # kendi preset'in varsa: Gradle + AAB zorunlu (Play Games / LevelPlay / Firebase için)
+            sed -i 's|^gradle_build/use_gradle_build=.*|gradle_build/use_gradle_build=true|' export_presets.cfg
+            sed -i 's|^gradle_build/export_format=.*|gradle_build/export_format=1|' export_presets.cfg
+          fi
+          # Titreşim izni her durumda açık olsun
+          if grep -q '^permissions/vibrate=' export_presets.cfg; then
+            sed -i 's|^permissions/vibrate=.*|permissions/vibrate=true|' export_presets.cfg
+          else
+            sed -i 's|^permissions/internet=.*|&\npermissions/vibrate=true|' export_presets.cfg
+          fi
+          grep '^permissions/vibrate=' export_presets.cfg || { echo "::error::permissions/vibrate eklenemedi"; exit 1; }
+          if [ -n "$ANDROID_PACKAGE" ]; then
+            sed -i "s|^package/unique_name=.*|package/unique_name=\"$ANDROID_PACKAGE\"|" export_presets.cfg
+          fi
+          if grep -q 'com.example' export_presets.cfg; then
+            echo "::error::Paket adı ayarlı değil. GitHub > Settings > Secrets and variables > Actions > Variables içine ANDROID_PACKAGE ekle (Play Console'daki paket adı)."
+            exit 1
+          fi
+          grep -E "^version/(code|name)=" export_presets.cfg
+
+      - name: Play Games eklentisini hazırla (indir + etkinleştir + game_id yaz)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PGS_GAME_ID: ${{ vars.PGS_GAME_ID }}
+          PGS_URL: ${{ vars.PGS_URL }}
+        run: python3 ci/prepare_pgs.py
+
+      - name: Debug keystore üret (sadece debug APK için, release'e dokunmaz)
+        run: |
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Asset'leri içe aktar
+        run: timeout 900 godot --headless --path . --import || true
+
+      - name: Debug APK üret (debug imzalı)
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          mkdir -p build
+          sed -i 's|^package/signed=.*|package/signed=true|' export_presets.cfg
+          sed -i 's|^gradle_build/export_format=.*|gradle_build/export_format=0|' export_presets.cfg
+          set -o pipefail
+          godot --headless --path . --export-debug "Android" "$PWD/build/jelly_galaxy-debug.apk" 2>&1 | tee build/export_debug.log
+          test -f build/jelly_galaxy-debug.apk || { echo "::error::APK oluşmadı, Godot loglarına bak."; exit 1; }
+
+      - name: LevelPlay / Firebase APK'ya girmiş mi kontrol et
+        run: |
+          grep -i "levelplay" build/export_debug.log || echo "::warning::Export logunda LevelPlayAds satırı yok -> eklenti çalışmamış olabilir"
+          python3 - <<'PY'
+          import json, os, zipfile
+          z = zipfile.ZipFile("build/jelly_galaxy-debug.apk")
+          man = z.read("AndroidManifest.xml")
+          def has(blob, s):
+              return s.encode() in blob or s.encode("utf-16le") in blob
+          dex = [z.read(n) for n in z.namelist() if n.endswith(".dex")]
+          def in_dex(s):
+              return any(s.encode() in d for d in dex)
+          ok_man = has(man, "LevelPlayAds") and has(man, "JellyFirebase")
+          ok_ads = in_dex("com/jellygalaxy/ads/LevelPlayAdsPlugin")
+          ok_fb = in_dex("com/jellygalaxy/ads/FirebaseBridgePlugin") and in_dex("com/google/firebase/analytics/FirebaseAnalytics")
+          print("Manifest'te eklenti kayıtları :", "VAR" if ok_man else "YOK")
+          print("DEX'te LevelPlay köprüsü      :", "VAR" if ok_ads else "YOK")
+          print("DEX'te Firebase köprüsü + SDK :", "VAR" if ok_fb else "YOK")
+          print("DEX'te LevelPlay GDPR sınıfı  :", "VAR" if in_dex("com/unity3d/mediation/LevelPlayPrivacySettings") else "YOK")
+          ok_vib = has(man, "android.permission.VIBRATE")
+          print("VIBRATE izni (titreşim)       :", "VAR" if ok_vib else "YOK")
+          if not ok_vib:
+              print("::warning::VIBRATE izni yok -> titreşim çalışmaz (export preset'e permissions/vibrate=true ekle)")
+          if not (ok_man and ok_ads and ok_fb):
+              print("::error::LevelPlay/Firebase eklentisi APK'ya girmemiş (oyun demo modunda kalır)")
+          if os.path.exists("firebase/google-services.json"):
+              app_id = json.load(open("firebase/google-services.json"))["client"][0]["client_info"]["mobilesdk_app_id"]
+              arsc = z.read("resources.arsc")
+              print("Firebase app id resources'ta  :", "VAR" if has(arsc, app_id) else "YOK")
+              if not has(arsc, app_id):
+                  print("::warning::Firebase değerleri APK'ya girmemiş (firebase_google_services.xml)")
+          PY
+
+      - name: Release AAB üret (İMZASIZ, imzayı sen atacaksın)
+        run: |
+          sed -i 's|^package/signed=.*|package/signed=false|' export_presets.cfg
+          sed -i 's|^gradle_build/export_format=.*|gradle_build/export_format=1|' export_presets.cfg
+          godot --headless --path . --export-release "Android" "$PWD/build/jelly_galaxy-release-unsigned.aab"
+          test -f build/jelly_galaxy-release-unsigned.aab || { echo "::error::AAB oluşmadı, Godot loglarına bak."; exit 1; }
+          ls -la build
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dergah-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
-          retention-days: 14
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dergah-release-aab-unsigned
-          path: build/app/outputs/bundle/release/app-release.aab
-          retention-days: 30
+          name: jelly-galaxy-android
+          path: |
+            game/build/jelly_galaxy-debug.apk
+            game/build/jelly_galaxy-release-unsigned.aab
